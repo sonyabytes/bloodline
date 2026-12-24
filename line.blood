@@ -1,0 +1,268 @@
+namespace bloodline
+
+/// Which end of the call this is. The caller makes the media offer.
+@derive(Copy, Eq, Hash, Show)
+pub enum Role { Caller, Callee }
+
+/// Where a call has got to.
+@derive(Copy, Eq, Hash, Show, std.Name)
+pub enum Phase {
+    /// We called them and their phone should be ringing.
+    Dialing,
+    /// They called us and our phone is ringing.
+    Ringing,
+    /// Both people said yes. Waiting for sound.
+    Connecting,
+    Connected,
+    /// The sound dropped and may come back.
+    Reconnecting,
+}
+
+/// Why a call is over, as this end saw it.
+@derive(Copy, Eq, Hash, Show, std.Name)
+pub enum Ending {
+    /// We hung up.
+    HungUp,
+    /// They hung up.
+    TheyHungUp,
+    /// We turned their call down.
+    Declined,
+    /// They turned our call down.
+    TheyDeclined,
+    /// They're on another call.
+    Busy,
+    /// We called and nobody picked up.
+    NoAnswer,
+    /// They called and we didn't pick up in time.
+    Missed,
+    /// Both people said yes, but the sound never connected or never came back.
+    Failed,
+}
+
+/// Something for your app to do. Carry these out in order.
+@derive(Eq, Hash, Show)
+pub enum Effect {
+    /// Send `signal` to `to` over your signaling channel.
+    Send { to: str, signal: Signal },
+    /// Someone's calling: play the ringtone, then call `Line.accept` or `Line.decline`.
+    Ring { from: str },
+    /// Stop ringing.
+    StopRing,
+    /// Open the microphone and start a media engine. When `offer` is true, this end makes the
+    /// offer.
+    StartMedia { offer: bool },
+    /// Give this to the media engine.
+    RemoteMedia(Media),
+    /// The sound dropped: make a new offer on the same call.
+    RestartMedia,
+    /// Close the microphone and the media engine.
+    StopMedia,
+    /// The call is over.
+    Ended { peer: str, why: Ending },
+}
+
+/// How long to wait, in milliseconds.
+@derive(Copy, Eq, Hash, Show)
+pub struct Config {
+    pub ring_ms: u64 = 30_000
+    pub connect_ms: u64 = 15_000
+    pub reconnect_ms: u64 = 20_000
+}
+
+/// The call can't do that right now, such as answering when nothing is ringing.
+@derive(Copy, Eq, Show)
+pub struct WrongPhase {}
+
+/// The call on a line.
+@derive(Eq, Hash, Show)
+pub struct Call {
+    pub id: str
+    pub peer: str
+    pub role: Role
+    pub phase: Phase
+    /// When this phase gives up, on the clock you pass in.
+    pub deadline: Option<u64>
+}
+
+/// One person's phone, which holds at most one call. It does no I/O: tell it what happened and
+/// it answers with what to do. `now` is in milliseconds from any clock that doesn't go backwards.
+@derive(Eq, Hash, Show)
+pub struct Line {
+    priv me: str
+    priv config: Config
+    priv call: Option<Call>
+}
+
+/// An idle line for `me`, the name the other end knows this person by.
+pub fn Line.new(me: str, config: Config) -> Line {
+    Line { me: me.clone(), config, call: .None }
+}
+
+/// The current call, or `.None` when idle.
+pub fn Line.call(l: Line) -> Option<Call> { l.call.clone() }
+
+/// The current call's phase, or `.None` when idle.
+pub fn Line.phase(l: Line) -> Option<Phase> {
+    match l.call { .Some(c) => .Some(c.phase), .None => .None }
+}
+
+/// Whether the microphone should be open.
+pub fn Line.is_live(l: Line) -> bool {
+    match l.call { .Some(c) => c.phase.is_live(), .None => false }
+}
+
+/// When to call `Line.tick` next, or `.None` when nothing is waiting.
+pub fn Line.deadline(l: Line) -> Option<u64> {
+    match l.call { .Some(c) => c.deadline, .None => .None }
+}
+
+pub fn Phase.is_live(p: Phase) -> bool { p is .Connecting | .Connected | .Reconnecting }
+
+/// Calls `peer`, or picks up if they're already calling us. `id` must be new and hard to guess, such
+/// as 128 random bits in hex. Fails when any other call is up.
+pub fn Line.dial(mut l: Line, peer: str, id: str, now: u64) -> Vec<Effect> fails { WrongPhase } {
+    if l.call is .Some(c) && c.phase is .Ringing && c.peer == peer { return l.accept(now)? }
+    if l.call.is_some() || peer == l.me { fail WrongPhase {} }
+    l.call = .Some(Call {
+        id: id.clone(), peer: peer.clone(), role: .Caller, phase: .Dialing, deadline: .Some(now + l.config.ring_ms),
+    })
+    [send(peer, id, .Invite)]
+}
+
+/// Picks up. Fails when nothing is ringing.
+pub fn Line.accept(mut l: Line, now: u64) -> Vec<Effect> fails { WrongPhase } {
+    let c = l.ringing()?
+    let out: Vec<Effect> = [.StopRing, send(c.peer, c.id, .Accept), .StartMedia { offer: false }]
+    l.enter(move c, .Connecting, .Some(now + l.config.connect_ms))
+    out
+}
+
+/// Turns the call down. Fails when nothing is ringing.
+pub fn Line.decline(mut l: Line) -> Vec<Effect> fails { WrongPhase } {
+    let c = l.ringing()?
+    l.end(c, .Some(.Refuse(.Declined)), .Declined)
+}
+
+/// Hangs up, whatever the call is doing. A ringing call is declined, and an idle line does
+/// nothing.
+pub fn Line.hang_up(mut l: Line) -> Vec<Effect> {
+    let .Some(c) = l.call.clone() else { return [] }
+    if c.phase is .Ringing { return l.end(c, .Some(.Refuse(.Declined)), .Declined) }
+    l.end(c, .Some(.Hangup), .HungUp)
+}
+
+/// Handles a signal. `from` is who your signaling server says sent it. Signals about another call,
+/// or from someone who isn't on this one, can't change it.
+pub fn Line.receive(mut l: Line, from: str, signal: Signal, now: u64) -> Vec<Effect> {
+    if signal.message is .Invite { return l.receive_invite(from, signal.call, now) }
+    let current = l.call.clone()
+    let ours = match current { .Some(c) => c.id == signal.call && c.peer == from, .None => false }
+    if !ours {
+        // They picked up a call we've already dropped, so our hangup never reached them.
+        if signal.message is .Accept { return [send(from, signal.call, .Hangup)] }
+        return []
+    }
+    let .Some(c) = current else { return [] }
+    match signal.message {
+        .Invite => [],
+        .Accept => {
+            if !(c.phase is .Dialing) { return [] }
+            l.enter(move c, .Connecting, .Some(now + l.config.connect_ms))
+            [.StartMedia { offer: true }]
+        },
+        .Refuse(why) => {
+            if !(c.phase is .Dialing) { return [] }
+            l.end(c, .None, match why { .Declined => .TheyDeclined, .Busy => .Busy, .NoAnswer => .NoAnswer })
+        },
+        .Hangup => l.end(c, .None, if c.phase is .Ringing { .Missed } else { .TheyHungUp }),
+        .Lost => if c.phase.is_live() { l.end(c, .None, .Failed) } else { [] },
+        .Media(m) => if c.phase.is_live() { [.RemoteMedia(m.clone())] } else { [] },
+    }
+}
+
+/// Something your media engine wants the other end to have. Ignored when no call is live.
+pub fn Line.local_media(l: Line, media: Media) -> Vec<Effect> {
+    let .Some(c) = l.call.clone() else { return [] }
+    if !c.phase.is_live() { return [] }
+    [send(c.peer, c.id, .Media(media.clone()))]
+}
+
+/// The media engine connected.
+pub fn Line.media_up(mut l: Line) {
+    let .Some(c) = l.call.clone() else { return }
+    if c.phase.is_live() { l.enter(move c, .Connected, .None) }
+}
+
+/// The media engine lost its connection. The caller makes a new offer, and both ends wait
+/// `Config.reconnect_ms` for it to work.
+pub fn Line.media_down(mut l: Line, now: u64) -> Vec<Effect> {
+    let .Some(c) = l.call.clone() else { return [] }
+    if !(c.phase is .Connected) { return [] }
+    let role = c.role
+    l.enter(move c, .Reconnecting, .Some(now + l.config.reconnect_ms))
+    if role is .Caller { [.RestartMedia] } else { [] }
+}
+
+/// Gives up on whatever has run out of time. Calling it early does nothing.
+pub fn Line.tick(mut l: Line, now: u64) -> Vec<Effect> {
+    let .Some(c) = l.call.clone() else { return [] }
+    let .Some(at) = c.deadline else { return [] }
+    if now < at { return [] }
+    match c.phase {
+        .Dialing => l.end(c, .Some(.Hangup), .NoAnswer),
+        .Ringing => l.end(c, .Some(.Refuse(.NoAnswer)), .Missed),
+        .Connecting | .Connected | .Reconnecting => l.end(c, .Some(.Lost), .Failed),
+    }
+}
+
+priv fn Line.receive_invite(mut l: Line, from: str, id: str, now: u64) -> Vec<Effect> {
+    let .Some(c) = l.call.clone() else {
+        l.call = .Some(Call {
+            id: id.clone(), peer: from.clone(), role: .Callee, phase: .Ringing, deadline: .Some(now + l.config.ring_ms),
+        })
+        return [.Ring { from: from.clone() }]
+    }
+    // The same invite, delivered twice.
+    if c.id == id && c.peer == from && c.role is .Callee { return [] }
+    if !(c.phase is .Dialing && c.peer == from) { return [send(from, id, .Refuse(.Busy))] }
+    // We called each other at the same moment. Both ends keep the call with the lower id, and
+    // both people already want to talk, so whoever loses picks up straight away.
+    let keep_ours = if c.id == id { l.me < from } else { c.id < id }
+    if keep_ours { return [] }
+    // Withdraw our own call out loud. If they've since hung up, our invite is ringing their phone.
+    let out: Vec<Effect> = [
+        send(from, c.id, .Hangup),
+        send(from, id, .Accept),
+        .StartMedia { offer: false },
+    ]
+    l.call = .Some(Call {
+        id: id.clone(), peer: from.clone(), role: .Callee, phase: .Connecting, deadline: .Some(now + l.config.connect_ms),
+    })
+    out
+}
+
+priv fn Line.ringing(l: Line) -> Call fails { WrongPhase } {
+    let .Some(c) = l.call.clone() else { fail WrongPhase {} }
+    if !(c.phase is .Ringing) { fail WrongPhase {} }
+    c
+}
+
+priv fn Line.enter(mut l: Line, move c: Call, phase: Phase, deadline: Option<u64>) {
+    c.phase = phase
+    c.deadline = deadline
+    l.call = .Some(c)
+}
+
+priv fn Line.end(mut l: Line, c: Call, tell: Option<Message>, why: Ending) -> Vec<Effect> {
+    l.call = .None
+    let out: Vec<Effect> = []
+    if c.phase is .Ringing { out.push(.StopRing) }
+    if c.phase.is_live() { out.push(.StopMedia) }
+    if tell is .Some(m) { out.push(send(c.peer, c.id, m)) }
+    out.push(.Ended { peer: c.peer.clone(), why })
+    out
+}
+
+priv fn send(to: str, call: str, message: Message) -> Effect {
+    .Send { to: to.clone(), signal: Signal { call: call.clone(), message: message.clone() } }
+}

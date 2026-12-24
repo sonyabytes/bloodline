@@ -1,0 +1,70 @@
+/// G.711, the codec of the telephone network since 1972: 8,000 samples a second, one byte each.
+/// Every WebRTC browser has to support it, as `PCMU` (mu-law) and `PCMA` (A-law).
+namespace bloodline.g711
+
+/// Samples per second.
+pub const RATE: u32 = 8_000
+
+/// Samples (and encoded bytes) in the usual 20 ms packet.
+pub const FRAME: u64 = 160
+
+priv const BIAS: i32 = 0x84
+priv const CLIP: i32 = 32_635
+
+/// One 16-bit sample as mu-law.
+pub fn ulaw_from_sample(sample: i16) -> u8 {
+    let x = sample.to_i32()
+    let sign: u32 = if x < 0 { 0x80 } else { 0 }
+    let mag = std.num.min(if x < 0 { -x } else { x }, CLIP) + BIAS
+    let exp = top_segment(mag >> 8)
+    let mantissa = ((mag >> (exp + 3).to_i32()) & 0x0f).to_u32()
+    (~(sign | (exp << 4) | mantissa)).to_u8()
+}
+
+/// One mu-law byte as a 16-bit sample.
+pub fn ulaw_to_sample(code: u8) -> i16 {
+    let c = (~code).to_u32()
+    let mag = ((((c & 0x0f) << 3) + 0x84) << ((c >> 4) & 7)).to_i32() - BIAS
+    (if (c & 0x80) != 0 { -mag } else { mag }).to_i16()
+}
+
+/// One 16-bit sample as A-law.
+pub fn alaw_from_sample(sample: i16) -> u8 {
+    let x = sample.to_i32()
+    let sign: u32 = if x < 0 { 0 } else { 0x80 }
+    // `-x - 1` keeps -32768 in range and gives -1 the smallest negative code.
+    let mag = if x < 0 { -x - 1 } else { x }
+    let exp = top_segment(mag >> 8)
+    let shift: i32 = if exp == 0 { 4 } else { (exp + 3).to_i32() }
+    let mantissa = ((mag >> shift) & 0x0f).to_u32()
+    ((sign | (exp << 4) | mantissa) ^ 0x55).to_u8()
+}
+
+/// One A-law byte as a 16-bit sample.
+pub fn alaw_to_sample(code: u8) -> i16 {
+    let c = code.to_u32() ^ 0x55
+    let exp = (c >> 4) & 7
+    let low = ((c & 0x0f) << 4) + 8
+    let mag = (if exp == 0 { low } else { (low + 0x100) << (exp - 1) }).to_i32()
+    (if (c & 0x80) != 0 { mag } else { -mag }).to_i16()
+}
+
+/// Encodes 8 kHz mono samples as mu-law, one byte each.
+pub fn ulaw_encode(samples: [i16]) -> Vec<u8> { [ulaw_from_sample(s) for s in samples] }
+
+/// Decodes mu-law to 8 kHz mono samples.
+pub fn ulaw_decode(bytes: [u8]) -> Vec<i16> { [ulaw_to_sample(b) for b in bytes] }
+
+/// Encodes 8 kHz mono samples as A-law, one byte each.
+pub fn alaw_encode(samples: [i16]) -> Vec<u8> { [alaw_from_sample(s) for s in samples] }
+
+/// Decodes A-law to 8 kHz mono samples.
+pub fn alaw_decode(bytes: [u8]) -> Vec<i16> { [alaw_to_sample(b) for b in bytes] }
+
+/// The position of the highest set bit in `v`, counting from 1, or 0 when none is set.
+priv fn top_segment(v: i32) -> u32 {
+    let n: u32 = 0
+    let rest = v
+    while rest > 0 { n += 1; rest = rest >> 1 }
+    n
+}

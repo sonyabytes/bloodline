@@ -1,0 +1,116 @@
+namespace bloodline
+
+/// Why a callee turned an invite down.
+@derive(Copy, Eq, Hash, Show)
+pub enum Refusal {
+    /// The person said no.
+    Declined,
+    /// They're already on a call.
+    Busy,
+    /// Nobody picked up in time.
+    NoAnswer,
+}
+
+/// What two media engines need to say to each other to connect. Bloodline carries these and
+/// never looks inside them.
+@derive(Eq, Hash, Show)
+pub enum Media {
+    Offer(str),
+    Answer(str),
+    Candidate { mid: str, candidate: str },
+}
+
+/// What one phone says to another.
+@derive(Eq, Hash, Show)
+pub enum Message {
+    Invite,
+    Accept,
+    Refuse(Refusal),
+    Hangup,
+    /// The sound never connected or never came back, so this phone gave up.
+    Lost,
+    Media(Media),
+}
+
+/// One message about one call. Your signaling channel has to deliver these in order, and has to
+/// say who really sent each one: don't take the sender's word for it.
+@derive(Eq, Hash, Show)
+pub struct Signal {
+    pub call: str
+    pub message: Message
+}
+
+/// The text wasn't a signal Bloodline understands.
+@derive(Eq, Show)
+pub struct BadSignal {
+    pub why: str
+}
+
+/// The longest signal `Signal.decode` accepts, in bytes. Real session descriptions are a few
+/// kilobytes.
+pub const MAX_SIGNAL_BYTES: u64 = 65_536
+
+/// The longest call id `Signal.decode` accepts, in bytes.
+pub const MAX_CALL_ID_BYTES: u64 = 128
+
+/// The flat JSON object on the wire, so a browser can use a signal without unwrapping it.
+@derive(std.Json)
+priv struct Wire {
+    @std.Json(rename: "type") kind: str,
+    call: str,
+    @std.Json(omit_empty: true) reason: str = "",
+    @std.Json(omit_empty: true) sdp: str = "",
+    @std.Json(omit_empty: true) mid: str = "",
+    @std.Json(omit_empty: true) candidate: str = "",
+}
+
+/// The signal as one JSON object, such as `{"type":"invite","call":"c1"}`.
+pub fn Signal.encode(s: Signal) -> str {
+    let w = Wire { kind: "", call: s.call.clone() }
+    match s.message {
+        .Invite => w.kind = "invite",
+        .Accept => w.kind = "accept",
+        .Hangup => w.kind = "hangup",
+        .Lost => w.kind = "lost",
+        .Refuse(why) => {
+            w.kind = "refuse"
+            w.reason = match why { .Declined => "declined", .Busy => "busy", .NoAnswer => "no_answer" }
+        },
+        .Media(.Offer(sdp)) => { w.kind = "offer"; w.sdp = sdp.clone() },
+        .Media(.Answer(sdp)) => { w.kind = "answer"; w.sdp = sdp.clone() },
+        .Media(.Candidate { mid, candidate }) => {
+            w.kind = "candidate"
+            w.mid = mid.clone()
+            w.candidate = candidate.clone()
+        },
+    }
+    std.json.encode(w)
+}
+
+/// Reads a signal from the network. Anything too long, malformed or unknown is refused.
+pub fn Signal.decode(text: str) -> Signal fails { BadSignal } {
+    if text.len() > MAX_SIGNAL_BYTES { fail BadSignal { why: "too long" } }
+    let w = std.json.decode<Wire>(text) catch { std.json.Bad { .. } => fail BadSignal { why: "not a signal object" } }
+    if w.call.is_empty() { fail BadSignal { why: "no call id" } }
+    if w.call.len() > MAX_CALL_ID_BYTES { fail BadSignal { why: "call id too long" } }
+    let message: Message = match w.kind {
+        "invite" => .Invite,
+        "accept" => .Accept,
+        "hangup" => .Hangup,
+        "lost" => .Lost,
+        "refuse" => match w.reason {
+            "declined" => .Refuse(.Declined),
+            "busy" => .Refuse(.Busy),
+            "no_answer" => .Refuse(.NoAnswer),
+            _ => fail BadSignal { why: "unknown reason" },
+        },
+        "offer" | "answer" => {
+            if w.sdp.is_empty() { fail BadSignal { why: "no sdp" } }
+            if w.kind == "offer" { .Media(.Offer(w.sdp.clone())) } else { .Media(.Answer(w.sdp.clone())) }
+        },
+        // An empty candidate is how WebRTC says "that was the last one".
+        "candidate" => .Media(.Candidate { mid: w.mid.clone(), candidate: w.candidate.clone() }),
+        _ => fail BadSignal { why: "unknown type" },
+    }
+    Signal { call: w.call.clone(), message }
+}

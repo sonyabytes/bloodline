@@ -1,0 +1,36 @@
+namespace bloodline.signal_tests
+
+priv fn refused(text: str) -> bool { (try bloodline.Signal.decode(text)).is_err() }
+
+test "signals look like plain JSON on the wire" {
+    let invite = bloodline.Signal { call: "c1", message: .Invite }
+    assert invite.encode() == "{\"type\":\"invite\",\"call\":\"c1\"}"
+    let busy = bloodline.Signal { call: "c1", message: .Refuse(.Busy) }
+    assert busy.encode() == "{\"type\":\"refuse\",\"call\":\"c1\",\"reason\":\"busy\"}"
+}
+
+test "every signal survives the trip" {
+    let all: Vec<bloodline.Message> = [
+        .Invite, .Accept, .Hangup, .Lost, .Refuse(.Declined), .Refuse(.Busy), .Refuse(.NoAnswer),
+        .Media(.Offer("v=0\r\n\"quoted\" \u{1F4DE}")), .Media(.Answer("v=0\r\n")),
+        .Media(.Candidate { mid: "0", candidate: "candidate:1 1 UDP 1 192.0.2.1 9 typ host" }),
+        .Media(.Candidate { mid: "0", candidate: "" }),
+    ]
+    for m in all {
+        let s = bloodline.Signal { call: "c1", message: m.clone() }
+        assert bloodline.Signal.decode(s.encode())? == s
+    }
+}
+
+test "junk from the network is refused" {
+    assert refused("")
+    assert refused("[]")
+    assert refused("{\"type\":\"invite\"}")
+    assert refused("{\"type\":\"invite\",\"call\":\"\"}")
+    assert refused("{\"type\":\"explode\",\"call\":\"c1\"}")
+    assert refused("{\"type\":\"refuse\",\"call\":\"c1\",\"reason\":\"rude\"}")
+    assert refused("{\"type\":\"offer\",\"call\":\"c1\"}")
+    let long = ""
+    for _ in 0..129 { long.push("x") }
+    assert refused("{\"type\":\"invite\",\"call\":\"$long\"}")
+}

@@ -1,0 +1,51 @@
+/// One phone call from dialing to hanging up, printed as it happens. There's no network and no
+/// sound: signals go straight from one phone to the other.
+namespace examples.first_call
+
+struct Phones { ada: bloodline.Line, bob: bloodline.Line }
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let phones = Phones {
+            ada: bloodline.Line.new("ada", bloodline.Config {}),
+            bob: bloodline.Line.new("bob", bloodline.Config {}),
+        }
+        call(mut phones) catch { bloodline.WrongPhase {} => std.sys.Stdio.eprintln("that button does nothing right now"), _ => ? }
+    }
+}
+
+fn call(mut phones: Phones) needs { std.sys.Stdio } fails { bloodline.WrongPhase, std.sys.IoError } {
+    say("Ada dials Bob.")?
+    carry_out(mut phones, "ada", phones.ada.dial("bob", "call-1", 0)?)?
+
+    say("Bob picks up.")?
+    carry_out(mut phones, "bob", phones.bob.accept(4_000)?)?
+
+    say("The media engines connect.")?
+    phones.ada.media_up()
+    phones.bob.media_up()
+
+    say("Ada hangs up.")?
+    carry_out(mut phones, "ada", phones.ada.hang_up())?
+}
+
+/// Does what `who`'s phone asked for. A real app would play sounds and use a network here.
+fn carry_out(mut phones: Phones, who: str, effects: Vec<bloodline.Effect>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for effect in effects {
+        match effect {
+            .Send { to, signal } => {
+                say("  $who -> $to  ${signal.encode()}")?
+                let next = if to == "ada" { phones.ada.receive(who, signal, 0) } else { phones.bob.receive(who, signal, 0) }
+                carry_out(mut phones, to, next)?
+            },
+            .Ring { from } => say("  $who: ring ring, it's $from")?,
+            .StopRing => say("  $who: ringing stops")?,
+            .StartMedia { offer } => say("  $who: microphone on${if offer { ", making the offer" } else { "" }}")?,
+            .StopMedia => say("  $who: microphone off")?,
+            .Ended { why, .. } => say("  $who: call over (${why.name()})")?,
+            .RemoteMedia(_) | .RestartMedia => {},
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

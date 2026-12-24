@@ -1,0 +1,134 @@
+namespace bloodline.line_tests
+
+priv fn sig(call: str, move m: bloodline.Message) -> bloodline.Signal { bloodline.Signal { call: call.clone(), message: m } }
+
+priv fn tell(to: str, call: str, move m: bloodline.Message) -> bloodline.Effect { .Send { to: to.clone(), signal: sig(call, move m) } }
+
+priv fn line(me: str) -> bloodline.Line { bloodline.Line.new(me, bloodline.Config {}) }
+
+priv fn connected() -> bloodline.Line fails { bloodline.WrongPhase } {
+    let ada = line("ada")
+    let _ = ada.dial("bob", "c1", 0)?
+    let _ = ada.receive("bob", sig("c1", .Accept), 10)
+    ada.media_up()
+    ada
+}
+
+test "a call from dialing to hanging up" {
+    let ada = line("ada")
+    let bob = line("bob")
+    assert ada.dial("bob", "c1", 0)? == [tell("bob", "c1", .Invite)]
+    assert bob.receive("ada", sig("c1", .Invite), 5) == [.Ring { from: "ada" }]
+    assert bob.accept(10)? == [.StopRing, tell("ada", "c1", .Accept), .StartMedia { offer: false }]
+    assert ada.receive("bob", sig("c1", .Accept), 15) == [.StartMedia { offer: true }]
+    assert ada.local_media(.Offer("v=0")) == [tell("bob", "c1", .Media(.Offer("v=0")))]
+    assert bob.receive("ada", sig("c1", .Media(.Offer("v=0"))), 20) == [.RemoteMedia(.Offer("v=0"))]
+    ada.media_up()
+    bob.media_up()
+    assert ada.phase() == .Some(.Connected) && bob.phase() == .Some(.Connected)
+    assert ada.deadline().is_none()
+    assert ada.hang_up() == [.StopMedia, tell("bob", "c1", .Hangup), .Ended { peer: "bob", why: .HungUp }]
+    assert bob.receive("ada", sig("c1", .Hangup), 30) == [.StopMedia, .Ended { peer: "ada", why: .TheyHungUp }]
+    assert ada.call().is_none() && bob.call().is_none()
+}
+
+test "declining tells the caller" {
+    let ada = line("ada")
+    let bob = line("bob")
+    let _ = ada.dial("bob", "c1", 0)?
+    let _ = bob.receive("ada", sig("c1", .Invite), 0)
+    assert bob.decline()? == [.StopRing, tell("ada", "c1", .Refuse(.Declined)), .Ended { peer: "ada", why: .Declined }]
+    assert ada.receive("bob", sig("c1", .Refuse(.Declined)), 1) == [.Ended { peer: "bob", why: .TheyDeclined }]
+}
+
+test "an unanswered call ends on both phones, and not a millisecond early" {
+    let ada = line("ada")
+    let bob = line("bob")
+    let _ = ada.dial("bob", "c1", 100)?
+    let _ = bob.receive("ada", sig("c1", .Invite), 200)
+    assert ada.deadline() == .Some(30_100)
+    assert ada.tick(30_099) == []
+    assert ada.tick(30_100) == [tell("bob", "c1", .Hangup), .Ended { peer: "bob", why: .NoAnswer }]
+    assert bob.tick(30_200) == [.StopRing, tell("ada", "c1", .Refuse(.NoAnswer)), .Ended { peer: "ada", why: .Missed }]
+}
+
+test "when the other phone gives up on the sound, nobody is blamed for hanging up" {
+    let ada = connected()?
+    assert ada.receive("bob", sig("c1", .Lost), 50) == [.StopMedia, .Ended { peer: "bob", why: .Failed }]
+}
+
+test "a third caller hears busy and the call carries on" {
+    let ada = connected()?
+    assert ada.receive("cam", sig("c9", .Invite), 50) == [tell("cam", "c9", .Refuse(.Busy))]
+    assert ada.phase() == .Some(.Connected)
+}
+
+test "a stranger who knows the call id can't touch the call" {
+    let ada = connected()?
+    assert ada.receive("mallory", sig("c1", .Hangup), 50) == []
+    assert ada.receive("mallory", sig("c1", .Media(.Offer("evil"))), 50) == []
+    assert ada.phase() == .Some(.Connected)
+}
+
+test "media before anyone has picked up is ignored" {
+    let bob = line("bob")
+    let _ = bob.receive("ada", sig("c1", .Invite), 0)
+    assert bob.receive("ada", sig("c1", .Media(.Offer("v=0"))), 1) == []
+    assert bob.local_media(.Offer("v=0")) == []
+    assert !bob.is_live()
+}
+
+test "dialing someone who is already calling picks up" {
+    let bob = line("bob")
+    let _ = bob.receive("ada", sig("c1", .Invite), 0)
+    assert bob.dial("ada", "c2", 1)? == [.StopRing, tell("ada", "c1", .Accept), .StartMedia { offer: false }]
+}
+
+test "dialing someone else while a call is ringing fails" {
+    let bob = line("bob")
+    let _ = bob.receive("ada", sig("c1", .Invite), 0)
+    let none: Vec<bloodline.Effect> = []
+    assert (bob.dial("cam", "c2", 1) ?? none) == none
+    assert bob.phase() == .Some(.Ringing)
+}
+
+test "calling each other at once becomes one call" {
+    let ada = line("ada")
+    let bob = line("bob")
+    let _ = ada.dial("bob", "c1", 0)?
+    let _ = bob.dial("ada", "c2", 0)?
+    assert ada.receive("bob", sig("c2", .Invite), 1) == []
+    assert bob.receive("ada", sig("c1", .Invite), 1) == [
+        tell("ada", "c2", .Hangup),
+        tell("ada", "c1", .Accept),
+        .StartMedia { offer: false },
+    ]
+    assert ada.receive("bob", sig("c2", .Hangup), 2) == []
+    assert ada.receive("bob", sig("c1", .Accept), 2) == [.StartMedia { offer: true }]
+}
+
+test "a dropped connection reconnects, or gives up" {
+    let ada = connected()?
+    assert ada.media_down(1_000) == [.RestartMedia]
+    assert ada.phase() == .Some(.Reconnecting)
+    ada.media_up()
+    assert ada.phase() == .Some(.Connected) && ada.tick(99_999) == []
+    let _ = ada.media_down(2_000)
+    assert ada.tick(22_000) == [.StopMedia, tell("bob", "c1", .Lost), .Ended { peer: "bob", why: .Failed }]
+}
+
+test "actions that make no sense right now are refused" {
+    let ada = line("ada")
+    assert (try ada.accept(0)).is_err()
+    assert (try ada.decline()).is_err()
+    assert (try ada.dial("ada", "c1", 0)).is_err()
+    assert ada.hang_up() == []
+    let _ = ada.dial("bob", "c1", 0)?
+    assert (try ada.dial("cam", "c2", 0)).is_err()
+    assert (try ada.accept(0)).is_err()
+}
+
+test "picking up a call that's already gone gets a hangup back" {
+    let ada = line("ada")
+    assert ada.receive("bob", sig("c1", .Accept), 0) == [tell("bob", "c1", .Hangup)]
+}

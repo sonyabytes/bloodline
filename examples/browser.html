@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodline</title>
+<link rel="icon" href="/icon.svg">
+<style>
+  :root { color-scheme: dark; font: 18px/1.4 system-ui, sans-serif; background: #141112; color: #f6f1ee; }
+  body { box-sizing: border-box; min-height: 100dvh; max-width: 24rem; margin: 0 auto; padding: 5.5rem 1.5rem 3rem; display: flex; flex-direction: column; text-align: center; }
+  h1 { font-size: 2.5rem; line-height: 1.1; letter-spacing: -.02em; margin: 0; }
+  p { margin: .75rem 0 auto; font-size: 1.5rem; color: #cfc5c1; text-wrap: balance; }
+  div { display: flex; gap: .75rem; }
+  button { flex: 1; font: inherit; font-size: 1.25rem; font-weight: 600; padding: 1.1rem 1rem; border: 0; border-radius: 1.25rem; cursor: pointer; color: #fff; background: #dc1f3a; }
+  button.go { color: #06210f; background: #4cd471; }
+  button:active { scale: .97; }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  button[hidden] { display: none; }
+</style>
+<h1 id="who"></h1>
+<p id="status" role="status">Ready</p>
+<div>
+  <button id="hangup" hidden>Hang up</button>
+  <button id="accept" class="go" hidden>Answer</button>
+  <button id="dial" class="go"></button>
+</div>
+<audio id="sound" autoplay></audio>
+<script>
+const $ = id => document.getElementById(id)
+const me = location.pathname.slice(1)
+const names = { ada: 'Ada', bob: 'Bob' }
+const them = names[me === 'ada' ? 'bob' : 'ada']
+const phases = {
+  idle: 'Ready', dialing: `Calling ${them}…`, ringing: `${them} is calling`,
+  connecting: 'Connecting…', connected: `On a call with ${them}`, reconnecting: 'Reconnecting…',
+}
+const endings = {
+  hung_up: 'You hung up', they_hung_up: `${them} hung up`, declined: 'You declined',
+  they_declined: `${them} declined`, busy: `${them} is on another call`, no_answer: `${them} didn't answer`,
+  missed: `You missed a call from ${them}`, failed: 'The call dropped',
+}
+let call = '', phase = 'idle', ending = '', peer = null, microphone = null
+
+// Requests run one at a time, so steps are carried out in the order the phone gave them.
+let queue = Promise.resolve(), waiting = 0
+function press(action, body = '') {
+  waiting++
+  queue = queue.then(async () => {
+    const reply = await fetch(`/${me}/${action}`, { method: 'POST', body })
+    const update = await reply.json()
+    call = update.call
+    phase = update.phase
+    if (phase !== 'idle') ending = ''
+    for (const step of update.steps) await steps[step.do](step)
+    draw()
+  }).catch(problem => { $('status').textContent = `Something went wrong: ${problem.message}` })
+    .finally(() => waiting--)
+}
+const sendMedia = media => press('media', JSON.stringify({ call, ...media }))
+
+// One function for each thing a bloodline.Effect can ask for.
+const steps = {
+  ring() { document.title = `${them} is calling` },
+  stopRing() { document.title = 'bloodline' },
+  async startMedia({ offer }) {
+    try {
+      microphone = await navigator.mediaDevices.getUserMedia({ audio: true })
+    } catch {
+      ending = 'Allow the microphone to make calls'
+      return press('hangup')
+    }
+    peer = new RTCPeerConnection()
+    for (const track of microphone.getTracks()) peer.addTrack(track, microphone)
+    peer.ontrack = ({ streams }) => { $('sound').srcObject = streams[0] }
+    peer.onicecandidate = ({ candidate }) => {
+      if (candidate) sendMedia({ type: 'candidate', mid: candidate.sdpMid, candidate: candidate.candidate })
+    }
+    peer.onconnectionstatechange = () => {
+      const state = peer?.connectionState
+      if (state === 'connected') press('up')
+      if (state === 'disconnected' || state === 'failed') press('down')
+    }
+    if (offer) await makeOffer()
+  },
+  async remoteMedia({ signal }) {
+    if (!peer) return
+    const { type, sdp, mid, candidate } = JSON.parse(signal)
+    if (type === 'candidate') return peer.addIceCandidate({ sdpMid: mid, candidate })
+    await peer.setRemoteDescription({ type, sdp })
+    if (type === 'offer') {
+      await peer.setLocalDescription()
+      sendMedia({ type: 'answer', sdp: peer.localDescription.sdp })
+    }
+  },
+  async restartMedia() { if (peer) await makeOffer({ iceRestart: true }) },
+  stopMedia() {
+    peer?.close()
+    microphone?.getTracks().forEach(track => track.stop())
+    peer = microphone = $('sound').srcObject = null
+  },
+  ended({ why }) { ending ||= endings[why] },
+}
+async function makeOffer(options) {
+  await peer.setLocalDescription(await peer.createOffer(options))
+  sendMedia({ type: 'offer', sdp: peer.localDescription.sdp })
+}
+
+function draw() {
+  $('status').textContent = phase === 'idle' && ending ? ending : phases[phase]
+  $('dial').hidden = phase !== 'idle'
+  $('accept').hidden = phase !== 'ringing'
+  $('hangup').hidden = phase === 'idle'
+  $('hangup').textContent = phase === 'ringing' ? 'Decline' : 'Hang up'
+}
+$('who').textContent = `${names[me]}'s phone`
+$('dial').textContent = `Call ${them}`
+for (const id of ['dial', 'accept', 'hangup']) $(id).onclick = () => press(id)
+draw()
+
+// Privacy browsers such as Helium can hide every network address, and then no call can connect.
+// Better to say so now than to sit on "Connecting…".
+async function canConnect() {
+  const probe = new RTCPeerConnection()
+  probe.createDataChannel('probe')
+  const found = new Promise(resolve => { probe.onicecandidate = e => resolve(e.candidate !== null) })
+  await probe.setLocalDescription()
+  return found.finally(() => probe.close())
+}
+canConnect().then(ok => {
+  if (ok) return setInterval(() => { if (!waiting) press('wait') }, 250)
+  $('dial').hidden = true
+  $('status').textContent = 'This browser hides its network address, so calls can’t connect. Try Chrome, or see “If it won’t connect” in the README.'
+})
+</script>
+</html>

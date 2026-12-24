@@ -1,0 +1,235 @@
+/// Two real `Line`s on a simulated network, in every order things can happen. Ada can call twice
+/// and Bob once. Ids are chosen so that when they call each other at once, each of them wins
+/// sometimes.
+namespace bloodline.model_tests
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Side { Ada, Bob }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    Dial(Side), Accept(Side), Decline(Side), HangUp(Side),
+    Deliver(Side), Lose(Side),
+    SoundUp(Side), SoundLost(Side), PeerGone(Side),
+    Timeout(Side),
+    /// Nobody does anything. Always possible, so no proof can lean on a person tapping a button.
+    Wait,
+}
+
+/// One person, their phone, and what's on its way to them.
+@derive(Eq, Hash)
+priv struct End {
+    priv line: bloodline.Line
+    priv inbox: Vec<bloodline.Signal>
+    priv ids: Vec<str>
+    priv ringing: bool
+    priv mic: bool
+    /// They dialed or picked up since their last call ended.
+    priv agreed: bool
+    /// An offer arrived before their media engine was running.
+    priv early_offer: bool
+}
+
+@derive(Eq, Hash)
+priv struct World { priv ada: End, priv bob: End }
+
+@derive(Copy, Eq)
+priv enum Bug { None, SilentWithdraw, StuckTimer }
+
+@derive(Copy)
+priv struct Phones { priv lossy: bool, priv bug: Bug }
+
+priv fn name(s: Side) -> str { match s { .Ada => "ada", .Bob => "bob" } }
+priv fn other(s: Side) -> Side { match s { .Ada => .Bob, .Bob => .Ada } }
+priv fn World.end(w: World, s: Side) -> view End { match s { .Ada => w.ada, .Bob => w.bob } }
+
+priv fn put(mut w: World, s: Side, move e: End) { match s { .Ada => w.ada = e, .Bob => w.bob = e } }
+
+/// Does what the line asked, like an app would.
+priv fn perform(m: Phones, mut w: World, s: Side, effects: Vec<bloodline.Effect>) {
+    let me = w.end(s).to_owned()
+    let them = w.end(other(s)).to_owned()
+    let withdrawing = effects.len() == 3 && effects[0] is .Send { .. }
+    for e in effects {
+        match e {
+            .Send { signal, .. } => {
+                if !(m.bug is .SilentWithdraw && withdrawing && signal.message is .Hangup) { them.inbox.push(signal.clone()) }
+            },
+            .Ring { .. } => me.ringing = true,
+            .StopRing => me.ringing = false,
+            .StartMedia { offer } => {
+                me.mic = true
+                if offer && me.line.call() is .Some(c) {
+                    them.inbox.push(bloodline.Signal { call: c.id.clone(), message: .Media(.Offer("sdp")) })
+                }
+            },
+            .StopMedia => me.mic = false,
+            .Ended { .. } => me.agreed = false,
+            .RemoteMedia(_) | .RestartMedia => {},
+        }
+    }
+    put(mut w, s, move me)
+    put(mut w, other(s), move them)
+}
+
+/// Whether both phones are live on the same call.
+priv fn joined(w: World) -> bool {
+    let .Some(a) = w.ada.line.call() else { return false }
+    let .Some(b) = w.bob.line.call() else { return false }
+    a.id == b.id && a.phase.is_live() && b.phase.is_live()
+}
+
+/// Whether both phones tell the same story: both idle, or on one call from opposite ends.
+priv fn agree(w: World) -> bool {
+    match (w.ada.line.call(), w.bob.line.call()) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a.id == b.id && a.role != b.role
+            && (joined(w) || (a.phase is .Dialing && b.phase is .Ringing) || (a.phase is .Ringing && b.phase is .Dialing)),
+        _ => false,
+    }
+}
+
+priv fn offers(m: Phones, w: World, s: Side, mut out: Vec<Act>) {
+    let e = w.end(s)
+    if e.inbox.len() > 0 { out.push(.Deliver(s)); if m.lossy { out.push(.Lose(s)) } }
+    let .Some(phase) = e.line.phase() else {
+        if e.ids.len() > 0 { out.push(.Dial(s)) }
+        return
+    }
+    if phase is .Ringing {
+        out.push(.Accept(s))
+        out.push(.Decline(s))
+        if e.ids.len() > 0 { out.push(.Dial(s)) }
+    } else {
+        out.push(.HangUp(s))
+    }
+    if (phase is .Connecting | .Reconnecting) && joined(w) { out.push(.SoundUp(s)) }
+    if phase is .Connected { out.push(if joined(w) { .SoundLost(s) } else { .PeerGone(s) }) }
+    if e.line.deadline().is_some() && !(m.bug is .StuckTimer && phase is .Ringing) { out.push(.Timeout(s)) }
+}
+
+impl verify.Model<World, Act> for Phones {
+    fn init(_m: Self, mut out: Vec<World>) {
+        let config = bloodline.Config {}
+        out.push(World {
+            ada: End { line: bloodline.Line.new("ada", config), inbox: [], ids: ["1", "3"], ringing: false, mic: false, agreed: false, early_offer: false },
+            bob: End { line: bloodline.Line.new("bob", config), inbox: [], ids: ["2"], ringing: false, mic: false, agreed: false, early_offer: false },
+        })
+    }
+
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        offers(m, w, .Ada, mut out)
+        offers(m, w, .Bob, mut out)
+        out.push(.Wait)
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let n = w.clone()
+        let s: Side = match a {
+            .Dial(s) | .Accept(s) | .Decline(s) | .HangUp(s) | .Deliver(s) | .Lose(s) => s,
+            .SoundUp(s) | .SoundLost(s) | .PeerGone(s) | .Timeout(s) => s,
+            .Wait => return .Some(n),
+        }
+        let me = n.end(s).to_owned()
+        let effects: Vec<bloodline.Effect> = match a {
+            .Dial(_) => {
+                let id = me.ids.remove(0) ?? ""
+                me.agreed = true
+                me.line.dial(name(other(s)), id, 0) catch { bloodline.WrongPhase {} => return .None }
+            },
+            .Accept(_) => { me.agreed = true; me.line.accept(0) catch { bloodline.WrongPhase {} => return .None } },
+            .Decline(_) => me.line.decline() catch { bloodline.WrongPhase {} => return .None },
+            .HangUp(_) => me.line.hang_up(),
+            .Deliver(_) => {
+                let signal = me.inbox.remove(0) catch { NotFound { .. } => return .None }
+                let waiting = match me.line.call() { .Some(c) => c.id == signal.call && !c.phase.is_live(), .None => false }
+                if signal.message is .Media(_) && waiting { me.early_offer = true }
+                me.line.receive(name(other(s)), signal, 0)
+            },
+            .Lose(_) => { let _ = me.inbox.remove(0) catch { NotFound { .. } => return .None }; [] },
+            .SoundUp(_) => { me.line.media_up(); [] },
+            .SoundLost(_) | .PeerGone(_) => me.line.media_down(0),
+            .Timeout(_) => me.line.tick(me.line.deadline() ?? 0),
+            .Wait => [],
+        }
+        put(mut n, s, move me)
+        perform(m, mut n, s, effects)
+        .Some(n)
+    }
+
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for s in [Side.Ada, Side.Bob] {
+            let e = w.end(s)
+            if e.mic && !e.agreed { broken.push(verify.FailureId.invariant("mic", .Custom("opened without consent"))) }
+            if e.mic != e.line.is_live() { broken.push(verify.FailureId.invariant("mic", .Custom("out of step"))) }
+            if e.ringing != (e.line.phase() == .Some(.Ringing)) { broken.push(verify.FailureId.invariant("ringtone", .Custom("out of step"))) }
+            if e.early_offer { broken.push(verify.FailureId.invariant("offer", .Custom("arrived too early"))) }
+        }
+        if !m.lossy && w.ada.inbox.len() == 0 && w.bob.inbox.len() == 0 && !agree(w) {
+            broken.push(verify.FailureId.invariant("phones", .Custom("disagree")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Claim { Ringing(Side), Quiet(Side), Alone(Side), NotAlone(Side) }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Law { Deliver(Side), Timeout(Side), PeerGone(Side) }
+
+priv fn alone(w: World, s: Side) -> bool { w.end(s).line.is_live() && !joined(w) }
+
+impl verify.Temporal<World, Act, Claim, Law> for Phones {
+    fn holds(_m: Self, p: Claim, w: World) -> bool {
+        match p {
+            .Ringing(s) => w.end(s).ringing,
+            .Quiet(s) => !w.end(s).ringing,
+            .Alone(s) => alone(w, s),
+            .NotAlone(s) => !alone(w, s),
+        }
+    }
+    /// Nothing says anyone has to pick up or hang up. Only machines are held to anything.
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Deliver(s) => .Some(.Deliver(s)),
+            .Timeout(s) => .Some(.Timeout(s)),
+            .PeerGone(s) => .Some(.PeerGone(s)),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        match law {
+            .Deliver(.Ada) => 0, .Deliver(.Bob) => 1, .Timeout(.Ada) => 2,
+            .Timeout(.Bob) => 3, .PeerGone(.Ada) => 4, .PeerGone(.Bob) => 5,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Claim>>, mut fair: Vec<verify.Fairness<Law>>) {
+        for s in [Side.Ada, Side.Bob] {
+            props.push(.LeadsTo { trigger: .Ringing(s), response: .Quiet(s) })
+            props.push(.LeadsTo { trigger: .Alone(s), response: .NotAlone(s) })
+            fair.push(.Weak { law: .Deliver(s) })
+            fair.push(.Weak { law: .Timeout(s) })
+            fair.push(.Weak { law: .PeerGone(s) })
+        }
+    }
+}
+
+test "on a working network the phones always end up agreeing" {
+    let phones = verify.spec<Phones, World, Act>(Phones { lossy: false, bug: .None })
+    let space = phones.explore(.{ name: "phones" })
+    phones.liveness(space, .{ name: "phones" })
+}
+
+test "when messages get lost, nobody rings forever or talks to nobody forever" {
+    let phones = verify.spec<Phones, World, Act>(Phones { lossy: true, bug: .None })
+    let space = phones.explore(.{ name: "lossy phones" })
+    phones.liveness(space, .{ name: "lossy phones" })
+}
+
+test "the model notices when the logic is broken" {
+    let silent = verify.spec<Phones, World, Act>(Phones { lossy: false, bug: .SilentWithdraw })
+    verify.breaks("silent withdraw", silent.try_explore(.{ name: "phones" }).verdict, op: .Some("phones")).assert_caught()
+    let stuck = verify.spec<Phones, World, Act>(Phones { lossy: true, bug: .StuckTimer })
+    let found = stuck.try_explore(.{ name: "phones" })
+    verify.breaks("stuck timer", stuck.try_liveness(found.space, .{ name: "phones" }), kind: .Some(.Liveness)).assert_caught()
+}

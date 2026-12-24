@@ -1,0 +1,30 @@
+namespace bloodline.g711_tests
+
+test "known mu-law values" {
+    assert bloodline.g711.ulaw_from_sample(0) == 0xff
+    assert bloodline.g711.ulaw_to_sample(0xff) == 0
+    assert bloodline.g711.ulaw_to_sample(0x00) == -32_124
+    assert bloodline.g711.ulaw_to_sample(0x80) == 32_124
+}
+
+test "known A-law values" {
+    assert bloodline.g711.alaw_from_sample(0) == 0xd5
+    assert bloodline.g711.alaw_to_sample(0xd5) == 8
+    assert bloodline.g711.alaw_to_sample(0x2a) == -32_256
+    assert bloodline.g711.alaw_to_sample(0xaa) == 32_256
+}
+
+test "every code decodes to a sample that encodes back to it" {
+    for i in 0..256u64 {
+        let code = i.to_u8()
+        // Mu-law has two zeros. 0x7f is the negative one, and comes back as 0xff.
+        let want: u8 = if code == 0x7f { 0xff } else { code }
+        assert bloodline.g711.ulaw_from_sample(bloodline.g711.ulaw_to_sample(code)) == want
+        assert bloodline.g711.alaw_from_sample(bloodline.g711.alaw_to_sample(code)) == code
+    }
+}
+
+test "the loudest samples don't overflow" {
+    assert bloodline.g711.ulaw_encode([-32_768, 32_767]) == [0x00, 0x80]
+    assert bloodline.g711.alaw_encode([-32_768, 32_767]) == [0x2a, 0xaa]
+}

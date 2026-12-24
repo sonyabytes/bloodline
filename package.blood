@@ -1,0 +1,11 @@
+/// Phone calls for Blood: who's ringing, who picked up, and who hung up first.
+///
+/// `Line` is one person's phone. Tell it what happened and it answers with what to do: send this
+/// signal, ring, open the microphone. It does no I/O, so it works with any signaling channel and
+/// any WebRTC engine. `Signal` is what phones send each other, as JSON. `g711` is the telephone
+/// codec that every WebRTC browser supports.
+Package {
+    name: "bloodline"
+    version: "0.1.0"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

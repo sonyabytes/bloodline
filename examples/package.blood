@@ -1,0 +1,9 @@
+/// Programs that use `bloodline`. Run one from the repository root, such as
+/// `blood run examples.first_call.main`.
+Package {
+    name: "bloodline-examples"
+    deps: [
+        Dep { name: "bloodline" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

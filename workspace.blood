@@ -1,0 +1,9 @@
+/// The library, and the examples that use it.
+Workspace {
+    members: [".", "examples"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

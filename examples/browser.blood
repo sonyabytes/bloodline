@@ -1,0 +1,160 @@
+/// A real call between two browser tabs. This server holds both phones, and each tab does what its
+/// phone says. The sound goes straight from one browser to the other.
+///
+/// Anyone who can reach the server can be Ada or Bob, so it only listens on this machine.
+namespace examples.browser
+
+@derive(Copy, Eq)
+enum Who { Ada, Bob }
+
+/// What a tab is told to do. `do` is the name of a function in `browser.html`.
+@derive(std.Json)
+struct Step {
+    @std.Json(rename: "do") act: str,
+    @std.Json(omit_empty: true) peer: str = "",
+    @std.Json(omit_empty: true) why: str = "",
+    offer: bool = false,
+    @std.Json(omit_empty: true) signal: str = "",
+}
+
+@derive(std.Json)
+struct Update { phase: str, call: str, steps: Vec<Step> }
+
+struct Phone { line: bloodline.Line, steps: Vec<Step> }
+
+struct Exchange { ada: Phone, bob: Phone }
+
+/// An effect that hasn't been carried out yet, and whose phone asked for it.
+struct Job { who: Who, effect: bloodline.Effect }
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read("examples/browser.html")?
+        let icon = std.sys.Fs.read("icon.svg")?
+        provide { Server(move page, move icon) } {
+            std.sys.Stdio.eprintln("Open http://localhost:8080/ada and http://localhost:8080/bob in two tabs.")
+            http.serve(8080)?
+        }
+    }
+}
+
+layer Server(move page: Vec<u8>, move icon: Vec<u8>): http.App needs { std.sys.Clock, std.sys.Random } {
+    let exchange: std.sync.Shared<std.sync.Mutex<Exchange>> = std.sync.Shared.new_mutex<Exchange>(Exchange.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/{who}", 1)?
+        b.add(.Post, "/{who}/{action}", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let who: Who = match req.param(0) ?? "" {
+            "ada" => .Ada,
+            "bob" => .Bob,
+            "icon.svg" => return http.Response.bytes(200, icon.clone()).with_content_type("image/svg+xml"),
+            _ => return http.Response.text(404, "try /ada or /bob\n"),
+        }
+        if req.route_id == 1 {
+            return http.Response.bytes(200, page.clone()).with_content_type("text/html; charset=utf-8")
+        }
+        let action = req.param(1) ?? ""
+        let body = std.bytes.to_str(req.body_bytes()) ?? ""
+        let now = std.sys.Clock.now() / 1_000_000
+        let id = call_id() catch { std.os.Errno { .. } => return http.Response.status(500) }
+        let update = std.sync.Shared.with_mutex(exchange, { mut x => x.press(who, action, body, id, now) })
+        http.Response.json(200, update)
+    }
+}
+
+fn Exchange.new() -> Exchange {
+    Exchange {
+        ada: Phone { line: bloodline.Line.new("ada", bloodline.Config {}), steps: [] },
+        bob: Phone { line: bloodline.Line.new("bob", bloodline.Config {}), steps: [] },
+    }
+}
+
+/// 128 random bits, so nobody can guess the next call.
+fn call_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(16)?)
+}
+
+fn Who.name(w: Who) -> str { match w { .Ada => "ada", .Bob => "bob" } }
+
+fn Who.other(w: Who) -> Who { match w { .Ada => .Bob, .Bob => .Ada } }
+
+/// Tells `who`'s phone what their tab did, and returns what the tab should do next.
+fn Exchange.press(mut x: Exchange, who: Who, action: str, body: str, id: str, now: u64) -> Update {
+    // Either phone's time might be up, whichever tab asked.
+    for w in [Who.Ada, Who.Bob] {
+        let late = match w { .Ada => x.ada.line.tick(now), .Bob => x.bob.line.tick(now) }
+        x.carry_out(w, late, now)
+    }
+    let effects = match who {
+        .Ada => act(mut x.ada.line, "bob", action, body, id, now),
+        .Bob => act(mut x.bob.line, "ada", action, body, id, now),
+    }
+    x.carry_out(who, effects, now)
+    match who { .Ada => x.ada.update(), .Bob => x.bob.update() }
+}
+
+/// A button that makes no sense right now, like "answer" just after they gave up, does nothing.
+fn act(mut l: bloodline.Line, peer: str, action: str, body: str, id: str, now: u64) -> Vec<bloodline.Effect> {
+    match action {
+        "dial" => l.dial(peer, id, now) ?? [],
+        "accept" => l.accept(now) ?? [],
+        "hangup" => l.hang_up(),
+        "up" => { l.media_up(); [] },
+        "down" => l.media_down(now),
+        "media" => {
+            let signal = bloodline.Signal.decode(body) catch { bloodline.BadSignal { .. } => return [] }
+            let current = match l.call() { .Some(c) => c.id == signal.call, .None => false }
+            if current && signal.message is .Media(m) { l.local_media(m) } else { [] }
+        },
+        _ => [],
+    }
+}
+
+/// Delivers signals to the other phone, and queues everything else for the tab.
+fn Exchange.carry_out(mut x: Exchange, who: Who, effects: Vec<bloodline.Effect>, now: u64) {
+    let jobs: Vec<Job> = [Job { who, effect: e.clone() } for e in effects]
+    let at: u64 = 0
+    while at < jobs.len() {
+        let job = jobs[at].clone()
+        at += 1
+        if job.effect is .Send { signal, .. } {
+            let to = job.who.other()
+            let next = match to {
+                .Ada => x.ada.line.receive("bob", signal, now),
+                .Bob => x.bob.line.receive("ada", signal, now),
+            }
+            for e in next { jobs.push(Job { who: to, effect: e.clone() }) }
+        } else {
+            match job.who { .Ada => x.ada.queue(job.effect), .Bob => x.bob.queue(job.effect) }
+        }
+    }
+}
+
+fn Phone.queue(mut p: Phone, effect: bloodline.Effect) {
+    let step: Step = match effect {
+        .Send { .. } => return,
+        .Ring { from } => Step { act: "ring", peer: from.clone() },
+        .StopRing => Step { act: "stopRing" },
+        .StartMedia { offer } => Step { act: "startMedia", offer },
+        .RemoteMedia(m) => {
+            let .Some(c) = p.line.call() else { return }
+            Step { act: "remoteMedia", signal: bloodline.Signal { call: c.id.clone(), message: .Media(m.clone()) }.encode() }
+        },
+        .RestartMedia => Step { act: "restartMedia" },
+        .StopMedia => Step { act: "stopMedia" },
+        .Ended { peer, why } => Step { act: "ended", peer: peer.clone(), why: why.name() },
+    }
+    p.steps.push(step)
+}
+
+fn Phone.update(mut p: Phone) -> Update {
+    let steps = std.mem.take(mut p.steps)
+    match p.line.call() {
+        .Some(c) => Update { phase: c.phase.name(), call: c.id.clone(), steps },
+        .None => Update { phase: "idle", call: "", steps },
+    }
+}

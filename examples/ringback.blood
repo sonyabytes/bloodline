@@ -1,0 +1,51 @@
+/// Writes `ringback.wav`: what you hear while the other phone rings in North America, stored as
+/// real G.711 mu-law. It sounds like a phone because it's encoded like one.
+namespace examples.ringback
+
+const RATE: u64 = 8_000
+const SECONDS: u64 = 6
+
+pub fn main() fails { std.sys.IoError } {
+    let sound = bloodline.g711.ulaw_encode(ringback())
+    provide { std.sys.Host } {
+        std.sys.Fs.write("ringback.wav", wav(sound))?
+        std.sys.Stdio.write_out("wrote ringback.wav (${sound.len()} samples)\n")?
+    }
+}
+
+/// 440 Hz and 480 Hz together, two seconds on and four seconds off.
+fn ringback() -> Vec<i16> {
+    let samples: Vec<i16> = Vec.with_capacity(RATE * SECONDS)
+    for i in 0..RATE * SECONDS {
+        let t = i.to_f64() / RATE.to_f64()
+        let on = i < RATE * 2
+        let wave = tone(440.0, t) + tone(480.0, t)
+        samples.push(if on { (wave * 6_000.0).to_i16() } else { 0 })
+    }
+    samples
+}
+
+fn tone(hz: f64, t: f64) -> f64 { std.f64.sin(6.283185307179586 * hz * t) }
+
+/// A mono 8 kHz WAV file holding mu-law bytes.
+fn wav(sound: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le((50 + sound.len()).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(18)
+    out.push_u16_le(7) // mu-law
+    out.push_u16_le(1) // one channel
+    out.push_u32_le(8_000) // samples a second
+    out.push_u32_le(8_000) // bytes a second
+    out.push_u16_le(1) // bytes a sample
+    out.push_u16_le(8) // bits a sample
+    out.push_u16_le(0)
+    out.push_str("fact")
+    out.push_u32_le(4)
+    out.push_u32_le(sound.len().to_u32())
+    out.push_str("data")
+    out.push_u32_le(sound.len().to_u32())
+    out.push_bytes(sound)
+    std.bytes.Bytes.into_vec(move out)
+}
