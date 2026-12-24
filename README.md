@@ -6,10 +6,6 @@
 
 **Phone calls for [Blood](https://github.com/anomalyco/blood): who's ringing, who picked up, and who hung up first.**
 
-<a href="https://github.com/sonyabytes/bloodline/raw/media/bloodline-film.mp4"><img src="https://raw.githubusercontent.com/sonyabytes/bloodline/media/bloodline-film.webp" alt="A short film: a white phone rings, blood runs down its cord to a black phone, Ada and Bob talk until the cord snaps, and then the call reconnects." width="720"></a>
-
-<sub><a href="https://github.com/sonyabytes/bloodline/raw/media/bloodline-film.mp4">Download it with sound</a> (9 MB)</sub>
-
 </div>
 
 WebRTC moves the sound, but it has no idea what a phone call is. Bloodline is that missing part: ringing, answering, declining, busy, no answer, reconnecting and hanging up.
