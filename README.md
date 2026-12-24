@@ -8,6 +8,8 @@
 
 </div>
 
+https://github.com/user-attachments/assets/a70b37c1-f247-492e-a3fc-805bf3b7b6e1
+
 WebRTC moves the sound, but it has no idea what a phone call is. Bloodline is that missing part: ringing, answering, declining, busy, no answer, reconnecting and hanging up.
 
 You tell it what happened, and it tells you what to do next. It does no I/O of its own, so it works with any signaling channel and any WebRTC engine, including the one in a browser.
